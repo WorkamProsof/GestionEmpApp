@@ -15,6 +15,9 @@ import { DatosbasicosService } from 'src/app/servicios/datosbasicos.service';
 import { FiltrosCertificadosComponent } from './filtros-certificados/filtros-certificados.component';
 import { VerPdfComponent } from './ver-pdf/ver-pdf.component';
 import { Browser } from '@capacitor/browser';
+import { Capacitor } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { DomSanitizer } from '@angular/platform-browser';
 import { Router } from '@angular/router';
 // Importaciones de componentes y pipes necesarios
@@ -332,28 +335,85 @@ export class CertificadosPage implements OnInit, OnDestroy {
 		});
 	}
 
-	async obtenerArchivo(url: string) {
-    const tienePermiso = await PermisosUtils.validarPermisoImperativo(
-      this.validacionPermisosService,
-      this.notificacionService,
-      60010073, // Permiso para descargar certificados
-      'descargar certificados'
-    );
+	async obtenerArchivo(
+		url: string,
+		nombreArchivo?: string,
+		permiso = 60010073,
+		accion = 'descargar certificados'
+	) {
+		if (!url || typeof url !== 'string' || !url.trim()) {
+			this.notificacionService.notificacion('Error: URL del documento inválida');
+			return;
+		}
 
-    if (!tienePermiso) {
-      return;
-    }
+		const esUrlTemporal = url.startsWith('blob:');
 
-    try {
-      // Crear un elemento <a> para descargar el archivo
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = url.split('/').pop() || 'documento.pdf'; // Nombre del archivo
-      link.click();
-    } catch (error) {
-      console.error('Error al descargar archivo:', error);
-      this.notificacionService.notificacion('Error al descargar el archivo');
-    }
+		try {
+			const tienePermiso = await PermisosUtils.validarPermisoImperativo(
+				this.validacionPermisosService,
+				this.notificacionService,
+				permiso,
+				accion
+			);
+
+			if (!tienePermiso) {
+				return;
+			}
+
+			const nombre = nombreArchivo || url.split('/').pop()?.split('?')[0] || 'documento.pdf';
+
+			if (Capacitor.isNativePlatform()) {
+				const response = await fetch(url);
+				if (!response.ok) {
+					throw new Error(`No fue posible obtener el archivo (${response.status})`);
+				}
+
+				const archivo = await response.blob();
+				if (archivo.size === 0) {
+					throw new Error('El archivo descargado está vacío');
+				}
+
+				const data = await this.blobToBase64(archivo);
+				const { uri } = await Filesystem.writeFile({
+					path: nombre,
+					data,
+					directory: Directory.Cache
+				});
+				await Share.share({
+					title: nombre,
+					url: uri,
+					dialogTitle: 'Guardar o compartir documento'
+				});
+			} else {
+				const link = document.createElement('a');
+				link.href = url;
+				link.download = nombre;
+				link.click();
+			}
+		} catch (error) {
+			console.error('Error al descargar archivo:', error);
+			this.notificacionService.notificacion('Error al descargar el archivo');
+		} finally {
+			if (esUrlTemporal) {
+				setTimeout(() => URL.revokeObjectURL(url), 1000);
+			}
+		}
+	}
+
+	private blobToBase64(blob: Blob): Promise<string> {
+		return new Promise((resolve, reject) => {
+			const reader = new FileReader();
+			reader.onerror = () => reject(reader.error || new Error('No fue posible leer el archivo'));
+			reader.onload = () => {
+				if (typeof reader.result !== 'string') {
+					reject(new Error('Formato de archivo no válido'));
+					return;
+				}
+
+				resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+			};
+			reader.readAsDataURL(blob);
+		});
 	}
 
 
@@ -407,7 +467,17 @@ export class CertificadosPage implements OnInit, OnDestroy {
         });
         await modal.present();
       } else if (event === 0) {
-        await pdfWorker.save();
+        const pdf = await pdfWorker.outputPdf('blob') as Blob;
+        if (pdf.size === 0) {
+          throw new Error('No fue posible generar el PDF de la carta laboral');
+        }
+
+        await this.obtenerArchivo(
+          URL.createObjectURL(pdf),
+          nombreArchivo,
+          60010071,
+          'generar carta laboral'
+        );
       } else {
         throw new Error(`Opción de carta laboral no soportada: ${event}`);
       }
